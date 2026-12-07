@@ -713,7 +713,9 @@ impl<W, F, S> ConsoleLayer<W, F, S> {
     ) where
         W: for<'writer> MakeWriter<'writer>,
     {
-        let mut out = self.make_writer.make_writer();
+        // Build the whole line first, so that lines from concurrent threads are
+        // not interleaved by writers that lock on each write, such as stderr.
+        let mut out = Vec::new();
 
         if depth > 0 {
             // Every other level has one initial pipe, followed by (depth - 1) prefixes.
@@ -742,6 +744,7 @@ impl<W, F, S> ConsoleLayer<W, F, S> {
             .ok();
         }
         writeln!(out).ok();
+        self.make_writer.make_writer().write_all(&out).ok();
     }
 }
 
@@ -1316,6 +1319,36 @@ mod tests {
         │  ├─ ✔ It works!
         ╰─ ✔ simple succeeded
         "###);
+    }
+
+    #[test]
+    fn test_concurrent_events_keep_lines_whole() {
+        let writer = MockWriter::new();
+        let dispatch = tracing::Dispatch::new(
+            Registry::default().with(ConsoleLayer::with_writer(writer.clone())),
+        );
+
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let dispatch = &dispatch;
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(dispatch, || {
+                        for i in 0..500 {
+                            console!(info, "thread {thread} event {i}");
+                        }
+                    })
+                });
+            }
+        });
+
+        let output = strip_non_deterministic(&writer.to_string());
+        let mut lines: Vec<&str> = output.lines().collect();
+        lines.sort();
+        let mut expected: Vec<String> = (0..4)
+            .flat_map(|thread| (0..500).map(move |i| format!("├─ ✔ thread {thread} event {i}")))
+            .collect();
+        expected.sort();
+        assert_eq!(lines, expected);
     }
 
     #[test]
